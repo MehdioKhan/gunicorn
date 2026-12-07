@@ -1,0 +1,699 @@
+# Phase 4 — `Price Lifecycle Rule` + `Pricing Audit Log` (F-O2C-004)
+
+Going with **Option A**: engine-first, chain resolution stubbed via `context["source_document"]` and `context["chain_states"]`. Phase 5 will walk real documents and supply those dicts — nothing in this phase changes when we wire up.
+
+---
+
+## 4.1 DocType: `Price Lifecycle Rule`
+
+**DocType → + Add DocType → Module: Sales → Is Submittable ☑ → Track Changes ☑ → Title Field: `title`**
+
+| Fieldname | Label | Type | Options | Extra |
+|---|---|---|---|---|
+| `naming_series` | Series | Select | `PLR-.#####` | Reqd, Hidden |
+| `title` | Title | Data | | Reqd, In List View |
+| `rule_code` | Rule Code | Data | | Reqd, Unique, In List View, In Standard Filter |
+| `status` | Status | Select | Draft\nPending Approval\nActive\nInactive | Read Only, Default `Draft`, In Standard Filter |
+| `reference_type` | Reference Type | Select | Sales Commercial Policy\nSales Price List\nGeneral | Reqd, In Standard Filter |
+| `reference_doc` | Reference Document | Dynamic Link | `reference_type` | Depends on `eval:doc.reference_type!="General"`, Mandatory Depends on |
+| `document_type` | Document Type | Select | Quotation\nSales Order\nDelivery Note\nSales Invoice\nCredit Invoice | Reqd, In List View, In Standard Filter |
+| `priority` | Priority | Int | | Default 100, In List View |
+| `pricing_mode` | Pricing Mode | Select | Calculate\nInherit | Reqd, In List View |
+| `refresh_mode` | Refresh Mode | Select | No Refresh\nAuto Refresh\nManual Refresh Required | Reqd, Default `Manual Refresh Required` |
+| `freeze_point` | Freeze Point | Select | After Save Quotation\nAfter Confirm Quotation\nAfter Save Sales Order\nAfter Confirm Sales Order\nNo Freeze | Reqd, Default `No Freeze` |
+| `allow_override` | Allow Manual Override | Check | | Default 1 |
+| `override_on_refresh` | Override on Refresh | Select | Keep Manual\nReplace on Refresh | Depends on `eval:doc.allow_override==1`, Default `Keep Manual` |
+| `valid_from` | Valid From | Date | | |
+| `valid_to` | Valid To | Date | | |
+| `amended_from` | Amended From | Link | Price Lifecycle Rule | Read Only, No Copy |
+| `description` | Description | Small Text | | |
+
+Save. Replace `apps/sales/sales/doctype/price_lifecycle_rule/price_lifecycle_rule.py` with:
+
+```python
+import frappe
+from frappe import _
+from frappe.model.document import Document
+from frappe.utils import getdate
+
+
+class PriceLifecycleRule(Document):
+    def validate(self):
+        self.validate_reference()
+        self.validate_override()
+        self.validate_dates()
+        self.validate_no_conflict()
+
+    def validate_reference(self):
+        if self.reference_type == "General":
+            self.reference_doc = None
+        elif not self.reference_doc:
+            frappe.throw(_("Reference Document is required for reference type {0}.").format(self.reference_type))
+
+    def validate_override(self):
+        if self.allow_override and not self.override_on_refresh:
+            frappe.throw(_("Override on Refresh must be set when Allow Manual Override is enabled."))
+
+    def validate_dates(self):
+        if self.valid_from and self.valid_to and getdate(self.valid_from) > getdate(self.valid_to):
+            frappe.throw(_("Valid From cannot be after Valid To."))
+
+    def validate_no_conflict(self):
+        """Two Active rules for the same doc type + same rank + same priority that overlap → ambiguous."""
+        if self.status != "Active":
+            return
+        candidates = frappe.get_all(
+            "Price Lifecycle Rule",
+            filters={
+                "name": ["!=", self.name or ""],
+                "status": "Active",
+                "docstatus": 1,
+                "document_type": self.document_type,
+                "priority": self.priority,
+                "reference_type": self.reference_type,
+            },
+            fields=["name", "valid_from", "valid_to", "reference_doc"],
+        )
+        for c in candidates:
+            if self.reference_type != "General" and c.reference_doc != self.reference_doc:
+                continue
+            if self._overlap(c.valid_from, c.valid_to):
+                frappe.throw(
+                    _(
+                        "Rule '{0}' conflicts with this one (same document type, reference, and priority) and overlaps in validity."
+                    ).format(c.name)
+                )
+
+    def _overlap(self, other_from, other_to):
+        a_from = getdate(self.valid_from) if self.valid_from else None
+        a_to = getdate(self.valid_to) if self.valid_to else None
+        b_from = getdate(other_from) if other_from else None
+        b_to = getdate(other_to) if other_to else None
+        if a_to and b_from and a_to < b_from:
+            return False
+        if b_to and a_from and b_to < a_from:
+            return False
+        return True
+```
+
+Restart `bench start`. The controller stops you from creating two Active rules that would be unresolvable at runtime.
+
+---
+
+## 4.2 DocType: `Pricing Audit Log`
+
+**No workflow, no submit. Read-only from the UI.**
+
+| Setting | Value |
+|---|---|
+| Name | `Pricing Audit Log` |
+| Module | Sales |
+| Naming | `naming_series` |
+| Title Field | `document_name` |
+| Search Fields | `document_name, item_code, customer` |
+
+Fields:
+
+| Fieldname | Label | Type | Options | Extra |
+|---|---|---|---|---|
+| `naming_series` | Series | Select | `PAL-{YYYY}-{#####}` | Reqd, Read Only |
+| `event_time` | Event Time | Datetime | | Default `Now`, Read Only, In List View |
+| `document_type` | Document Type | Data | | Read Only, In Standard Filter |
+| `document_name` | Document Name | Data | | Read Only, In List View, In Standard Filter |
+| `item_code` | Item Code | Data | | Read Only, In List View |
+| `customer` | Customer | Data | | Read Only, In Standard Filter |
+| `event_type` | Event Type | Select | Price Computed\nPrice Refreshed\nPrice Inherited\nPrice Overridden\nPrice Frozen | Read Only, In List View, In Standard Filter |
+| `source` | Source | Select | Price List\nPolicy\nManual Override\nInherit\nRefresh | Read Only, In Standard Filter |
+| `old_value` | Old Value | Float | | Read Only |
+| `new_value` | New Value | Float | | Read Only, In List View |
+| `changed_by` | Changed By | Link | User | Read Only, Default `__user`, In Standard Filter |
+| `lifecycle_rule` | Lifecycle Rule | Link | Price Lifecycle Rule | Read Only |
+| `details` | Details | Long Text | | Read Only |
+
+Permissions: **only System Manager**, `Read + Create` (Create is needed only for System Manager if they manually add; automated inserts use `ignore_permissions=True` and don't need it). Do not give any write/delete permissions to anyone.
+
+---
+
+## 4.3 The engine
+
+Create `apps/sales/sales/commercial/lifecycle_engine.py`:
+
+```python
+# apps/sales/sales/commercial/lifecycle_engine.py
+import json
+
+import frappe
+from frappe import _
+from frappe.utils import flt, getdate
+
+
+_RANK = {"Sales Commercial Policy": 0, "Sales Price List": 1, "General": 2}
+
+
+# ---------------- Resolution ----------------
+
+def resolve_lifecycle_rule(document_type, context):
+    """
+    Return the winning Price Lifecycle Rule for this context, or None.
+
+    Precedence: reference-type rank (Policy > Price List > General) then priority desc.
+    A rule matches only if the reference is consistent with the context:
+      - 'Sales Commercial Policy' → context['applied_policies'] must contain reference_doc
+      - 'Sales Price List'        → context['applied_price_list'] must equal reference_doc
+      - 'General'                 → always
+    """
+    on_date = getdate(context.get("on_date") or frappe.utils.today())
+    rows = frappe.get_all(
+        "Price Lifecycle Rule",
+        filters={"status": "Active", "docstatus": 1, "document_type": document_type},
+        fields=["name"],
+    )
+    candidates = []
+    for r in rows:
+        doc = frappe.get_doc("Price Lifecycle Rule", r.name)
+        if doc.valid_from and getdate(doc.valid_from) > on_date:
+            continue
+        if doc.valid_to and getdate(doc.valid_to) < on_date:
+            continue
+        if not _reference_matches(doc, context):
+            continue
+        candidates.append(doc)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda d: (_RANK.get(d.reference_type, 99), -int(d.priority or 0)))
+    return candidates[0]
+
+
+def _reference_matches(rule, context):
+    rt = rule.reference_type
+    if rt == "General":
+        return True
+    if rt == "Sales Price List":
+        return context.get("applied_price_list") == rule.reference_doc
+    if rt == "Sales Commercial Policy":
+        return rule.reference_doc in (context.get("applied_policies") or [])
+    return False
+
+
+# ---------------- State ----------------
+
+def is_frozen(rule, context):
+    """
+    Return True if the price on the current document must not change.
+
+    Freeze is triggered when the upstream document referenced by `freeze_point`
+    has reached the required state. Caller supplies:
+      context['chain_states'] = {
+          'Quotation': 'draft'|'submitted'|None,
+          'Sales Order': 'draft'|'submitted'|None,
+          ...
+      }
+    """
+    if not rule or rule.freeze_point == "No Freeze":
+        return False
+    fp = rule.freeze_point
+    states = context.get("chain_states") or {}
+    if fp == "After Save Quotation":
+        return states.get("Quotation") in ("draft", "submitted")
+    if fp == "After Confirm Quotation":
+        return states.get("Quotation") == "submitted"
+    if fp == "After Save Sales Order":
+        return states.get("Sales Order") in ("draft", "submitted")
+    if fp == "After Confirm Sales Order":
+        return states.get("Sales Order") == "submitted"
+    return False
+
+
+def should_refresh(rule, context):
+    """Return True if the rule requests an automatic refresh right now."""
+    if not rule:
+        return False
+    if rule.pricing_mode == "Inherit":
+        return False
+    if is_frozen(rule, context):
+        return False
+    if rule.refresh_mode != "Auto Refresh":
+        return False
+    return bool(context.get("changed_factors"))
+
+
+def can_manual_refresh(rule, context):
+    if not rule:
+        return False
+    if rule.pricing_mode == "Inherit":
+        return False
+    if rule.refresh_mode == "No Refresh":
+        return False
+    return not is_frozen(rule, context)
+
+
+def inherit_prices_from_source(context):
+    """Pull per-item rates from `context['source_document']`; throws if source missing."""
+    src = context.get("source_document")
+    if not src or not src.get("lines"):
+        frappe.throw(_("Inherit mode requires a valid source document."))
+    rates = {}
+    for l in src["lines"]:
+        rates[l["item_code"]] = {"rate": flt(l.get("rate")), "uom": l.get("uom")}
+    return rates
+
+
+# ---------------- Compute ----------------
+
+def compute_line_prices(document_type, context):
+    """
+    Given a document context, resolve the rule and produce final line rates + audit events.
+
+    `context` shape:
+      customer, on_date, currency?, applied_price_list?, applied_policies?,
+      changed_factors? (list of str), chain_states?, source_document?,
+      lines: [{ item_code, qty, uom, final_rate?, is_manual_override?, ... }]
+    """
+    rule = resolve_lifecycle_rule(document_type, context)
+    if not rule:
+        frappe.throw(_("No active Price Lifecycle Rule for {0}.").format(document_type))
+
+    frozen = is_frozen(rule, context)
+    refresh = should_refresh(rule, context)
+    mode = rule.pricing_mode
+
+    result = {
+        "rule": rule.name,
+        "pricing_mode": mode,
+        "is_frozen": frozen,
+        "will_refresh": refresh,
+        "lines": [],
+        "audit": [],
+    }
+
+    if mode == "Inherit":
+        inherited = inherit_prices_from_source(context)
+        for line in context.get("lines", []):
+            ic = line["item_code"]
+            if ic not in inherited:
+                frappe.throw(_("Inherit mode: source has no price for item {0}.").format(ic))
+            computed = inherited[ic]["rate"]
+            prev = line.get("final_rate")
+            final = computed
+            event = "Price Inherited"
+            result["lines"].append(
+                {**line, "computed_rate": computed, "final_rate": final, "price_source": "Inherit"}
+            )
+            result["audit"].append(
+                _audit(rule, "Price Inherited", "Inherit", prev, final, ic, context)
+            )
+        return result
+
+    # Calculate mode
+    from sales.commercial.price_list_resolver import get_price
+    from sales.commercial.policy_engine import apply_policies_to_line
+
+    for line in context.get("lines", []):
+        ic = line["item_code"]
+        qty = flt(line.get("qty"))
+        uom = line.get("uom")
+        pl_rate, pl_doc = get_price(
+            context["customer"], ic, uom, context["on_date"], context.get("currency")
+        )
+        if pl_rate is None:
+            frappe.throw(_("No price found for item {0} on {1}.").format(ic, context["on_date"]))
+        applied = apply_policies_to_line(context["customer"], ic, qty, pl_rate, context["on_date"])
+        computed = applied["final_rate"]
+
+        prev = line.get("final_rate")
+        manual = bool(line.get("is_manual_override"))
+
+        if frozen:
+            final = prev if prev is not None else computed
+            event = "Price Frozen" if prev is not None else "Price Computed"
+            source = "Price List"
+        elif prev is None:
+            final = computed
+            event = "Price Computed"
+            source = "Price List"
+        elif refresh:
+            if manual and rule.allow_override and rule.override_on_refresh == "Keep Manual":
+                final = prev
+                event = "Price Overridden"
+                source = "Manual Override"
+            else:
+                final = computed
+                event = "Price Refreshed"
+                source = "Refresh"
+        else:
+            final = prev
+            event = "Price Overridden" if manual else "Price Refreshed"
+            source = "Manual Override" if manual else "Price List"
+
+        enriched = {
+            **line,
+            "computed_rate": computed,
+            "final_rate": final,
+            "price_source": source,
+            "applied_price_list": pl_doc.name if pl_doc else None,
+            "applied_policies": [a["name"] for a in applied.get("applied", [])],
+        }
+        result["lines"].append(enriched)
+
+        should_log = (
+            event in ("Price Refreshed", "Price Overridden", "Price Inherited")
+            or flt(prev) != flt(final)
+        )
+        if should_log:
+            result["audit"].append(
+                _audit(
+                    rule,
+                    event,
+                    source,
+                    prev,
+                    final,
+                    ic,
+                    context,
+                    extra={
+                        "computed_rate": computed,
+                        "applied_price_list": enriched["applied_price_list"],
+                        "applied_policies": [
+                            {"name": a["name"], "amount": a["amount"], "direction": a["direction"]}
+                            for a in applied.get("applied", [])
+                        ],
+                    },
+                )
+            )
+
+    return result
+
+
+def log_price_events(document_type, document_name, result, customer=None):
+    """Persist audit entries for a compute_line_prices result."""
+    for entry in result["audit"]:
+        try:
+            frappe.get_doc(
+                {
+                    "doctype": "Pricing Audit Log",
+                    "document_type": document_type,
+                    "document_name": document_name,
+                    "customer": customer,
+                    "item_code": entry["item_code"],
+                    "event_type": entry["event_type"],
+                    "source": entry["source"],
+                    "old_value": entry["old_value"],
+                    "new_value": entry["new_value"],
+                    "lifecycle_rule": entry["lifecycle_rule"],
+                    "details": json.dumps(entry["details"]),
+                }
+            ).insert(ignore_permissions=True)
+        except Exception:
+            frappe.log_error(title="Pricing Audit Log insert failed", message=frappe.get_traceback())
+
+
+def _audit(rule, event_type, source, old, new, item_code, context, extra=None):
+    return {
+        "lifecycle_rule": rule.name,
+        "event_type": event_type,
+        "source": source,
+        "old_value": flt(old) if old is not None else None,
+        "new_value": flt(new),
+        "item_code": item_code,
+        "details": {
+            "pricing_mode": rule.pricing_mode,
+            "on_date": str(context.get("on_date")),
+            "applied_price_list": context.get("applied_price_list"),
+            "applied_policies": context.get("applied_policies") or [],
+            **(extra or {}),
+        },
+    }
+```
+
+---
+
+## 4.4 Extend `api.py`
+
+Add to the top of `apps/sales/sales/api.py` if not already there:
+
+```python
+import json
+```
+
+Then append:
+
+```python
+@frappe.whitelist()
+def test_lifecycle_rule_resolution(
+    document_type: str,
+    customer: str,
+    on_date: str,
+    applied_price_list: str | None = None,
+    applied_policies: str | None = None,
+) -> dict:
+    from sales.commercial.lifecycle_engine import resolve_lifecycle_rule
+    ctx = {
+        "customer": customer,
+        "on_date": on_date,
+        "applied_price_list": applied_price_list,
+        "applied_policies": applied_policies.split(",") if applied_policies else [],
+    }
+    rule = resolve_lifecycle_rule(document_type, ctx)
+    if not rule:
+        return {"error": "no_rule"}
+    return {
+        "name": rule.name,
+        "title": rule.title,
+        "pricing_mode": rule.pricing_mode,
+        "refresh_mode": rule.refresh_mode,
+        "freeze_point": rule.freeze_point,
+        "allow_override": rule.allow_override,
+        "reference_type": rule.reference_type,
+        "reference_doc": rule.reference_doc,
+        "priority": rule.priority,
+    }
+
+
+@frappe.whitelist()
+def test_freeze_status(
+    document_type: str,
+    customer: str,
+    on_date: str,
+    chain_states: str = "{}",
+    applied_price_list: str | None = None,
+    applied_policies: str | None = None,
+) -> dict:
+    from sales.commercial.lifecycle_engine import is_frozen, resolve_lifecycle_rule
+    ctx = {
+        "customer": customer,
+        "on_date": on_date,
+        "chain_states": json.loads(chain_states),
+        "applied_price_list": applied_price_list,
+        "applied_policies": applied_policies.split(",") if applied_policies else [],
+    }
+    rule = resolve_lifecycle_rule(document_type, ctx)
+    if not rule:
+        return {"error": "no_rule"}
+    return {
+        "is_frozen": is_frozen(rule, ctx),
+        "freeze_point": rule.freeze_point,
+        "refresh_mode": rule.refresh_mode,
+    }
+
+
+@frappe.whitelist()
+def test_lifecycle_compute(payload: str) -> dict:
+    from sales.commercial.lifecycle_engine import compute_line_prices
+    return compute_line_prices(**json.loads(payload))
+```
+
+```bash
+bench --site your-site.local clear-cache
+```
+
+---
+
+## 4.5 Workflow + Permissions
+
+**Workflow** `Price Lifecycle Rule Approval` — identical pattern:
+States `Draft(0) → Pending Approval(0) → Active(1) → Inactive(2)`; transitions `Submit for Approval`, `Approve`, `Reject`, `Deactivate` — all restricted to `Sales Manager`.
+
+**Permissions** on `Price Lifecycle Rule`:
+
+| Role | Read | Write | Create | Submit | Cancel | Amend |
+|---|---|---|---|---|---|---|
+| Sales User | ☑ | | | | | |
+| Sales Manager | ☑ | ☑ | ☑ | ☑ | ☑ | ☑ |
+| System Manager | ☑ | ☑ | ☑ | ☑ | ☑ | ☑ |
+
+**Permissions** on `Pricing Audit Log`:
+
+| Role | Read | Create |
+|---|---|---|
+| System Manager | ☑ | ☑ |
+
+(Remove the default `All` row — audit log must be insert-only by the engine.)
+
+---
+
+## 4.6 Workspace update
+
+Add to the Sales workspace:
+- Shortcuts: `Price Lifecycle Rule`, `Pricing Audit Log`
+- Card "Commercial": `Price Lifecycle Rule`
+- Card "Audit": `Pricing Audit Log`, `Control Violation Log`
+
+---
+
+## 4.7 Verification checklist (browser console)
+
+Prepare the baseline payloads once. Replace names with what actually exists on your site (`SPL-00001`, `SCP-00001`, `Acme`, `SKU-1`, `SKU-2`).
+
+```js
+const calcPayload = (overrides={}) => JSON.stringify({
+  document_type: "Sales Order",
+  context: {
+    customer: "Acme",
+    on_date: "2026-12-01",
+    applied_price_list: "SPL-00001",
+    applied_policies: ["SCP-00001"],
+    changed_factors: [],
+    chain_states: {},
+    lines: [
+      { item_code: "SKU-1", qty: 2, uom: "Nos" },
+      { item_code: "SKU-2", qty: 1, uom: "Nos" },
+    ],
+    ...overrides,
+  },
+});
+```
+
+**1 — no rule → throws**
+Fresh Sales Order rule does not exist yet:
+```js
+frappe.call({method:"sales.api.test_lifecycle_rule_resolution",
+  args:{document_type:"Sales Order", customer:"Acme", on_date:"2026-12-01"}}).then(r=>console.log(r.message));
+// → {error:"no_rule"}
+```
+And calling `test_lifecycle_compute` with a fresh context should raise `No active Price Lifecycle Rule for Sales Order.`
+
+**2 — create a General rule**, `document_type = Sales Order`, `pricing_mode = Calculate`, `refresh_mode = Manual Refresh Required`, `freeze_point = No Freeze`. Approve it (Active).
+Re-run `test_lifecycle_rule_resolution` → `{name:"PLR-00001", pricing_mode:"Calculate", ...}`. ✓ FS-001, FS-002
+
+**3 — Calculate compute** (new doc, no previous final rate)
+```js
+frappe.call({method:"sales.api.test_lifecycle_compute", args:{payload: calcPayload()}}).then(r=>console.log(r.message));
+// lines[0].computed_rate = (100 - policy discounts applied)
+// lines[0].event via audit: "Price Computed"
+// will_refresh: false (Manual Refresh Required)
+```
+
+**4 — Manual refresh path**: change `refresh_mode` to `Auto Refresh`, set `changed_factors: ["Price List"]`:
+```js
+frappe.call({method:"sales.api.test_lifecycle_compute",
+  args:{payload: calcPayload({changed_factors:["Price List"],
+    lines:[
+      {item_code:"SKU-1", qty:2, uom:"Nos", final_rate:90},
+      {item_code:"SKU-2", qty:1, uom:"Nos", final_rate:200},
+    ]})}}).then(r=>console.log(r.message));
+// will_refresh: true → lines[0].event = "Price Refreshed", new value = fresh computed
+```
+Change `changed_factors` to `[]` → `will_refresh:false`, final values kept as provided, event = "Price Refreshed" for policy-driven lines?  (Depends on final != computed; if equal, event = "Price Refreshed" still logged). ✓ FS-003
+
+**5 — Refresh blocked by No Refresh**
+Set `refresh_mode = No Refresh`. Re-run step 4 payload → `will_refresh:false`, final unchanged. ✓
+
+**6 — Refresh blocked by Inherit**
+Set `pricing_mode = Inherit`. `should_refresh` returns false regardless of factors. ✓
+
+**7 — Inherit compute**
+Add `source_document` to payload:
+```js
+const inheritPayload = JSON.stringify({
+  document_type: "Sales Order",
+  context: {
+    customer: "Acme", on_date: "2026-12-01",
+    applied_price_list: "SPL-00001", applied_policies: [],
+    chain_states: {},
+    source_document: { lines: [
+      { item_code:"SKU-1", rate: 88, uom:"Nos" },
+      { item_code:"SKU-2", rate: 199, uom:"Nos" },
+    ]},
+    lines: [
+      { item_code:"SKU-1", qty:2, uom:"Nos", final_rate:90 },
+      { item_code:"SKU-2", qty:1, uom:"Nos", final_rate:200 },
+    ],
+  },
+});
+frappe.call({method:"sales.api.test_lifecycle_compute", args:{payload: inheritPayload}}).then(r=>console.log(r.message));
+// lines[0].final_rate = 88, lines[1].final_rate = 199, all event = "Price Inherited"
+```
+Missing `source_document` → throws `Inherit mode requires a valid source document.` ✓ FS-002, FS-003
+
+**8 — Freeze after Confirm Sales Order**
+Set rule `freeze_point = After Confirm Sales Order`. Run `test_freeze_status` with:
+```js
+chain_states: JSON.stringify({ "Sales Order": "draft" })   // → is_frozen: false
+chain_states: JSON.stringify({ "Sales Order": "submitted" }) // → is_frozen: true
+```
+Then run `test_lifecycle_compute` with the "submitted" chain state and an existing `final_rate: 90`:
+```js
+// final_rate stays at 90, event = "Price Frozen" → line 0's value is locked
+```
+Attempting refresh (`changed_factors:["Price List"]`) with frozen state → final stays at 90. ✓ FS-004
+
+**9 — Manual override behavior (Keep Manual)**
+Set `refresh_mode = Auto Refresh`, `allow_override = 1`, `override_on_refresh = Keep Manual`. Supply lines with `is_manual_override: true, final_rate: 80`. Trigger refresh with `changed_factors:["Price List"]`:
+```js
+// final_rate = 80 (kept), event = "Price Overridden", source = "Manual Override"
+```
+Change `override_on_refresh = Replace on Refresh`, re-run: `final_rate` becomes fresh computed, event = "Price Refreshed". ✓ FS-005
+
+**10 — Reference type ranking**
+Create two rules for `Sales Order`: one `General` with priority 100, one `Sales Price List / SPL-00001` with priority 50. Both Active. Re-run `test_lifecycle_rule_resolution` with `applied_price_list: "SPL-00001"` → returns the SPL rule (rank 1 beats General rank 2, regardless of priority). Remove `applied_price_list` → returns the General rule. ✓ FS-001
+
+**11 — Conflict prevention**
+Create another Active rule with same doc type + same reference + same priority + overlapping validity. Save → controller throws. ✓
+
+**12 — Audit log written**
+Run step 3 with a real `document_name: "SO-TEST-1"`, then in `bench console`:
+```python
+for r in frappe.get_all("Pricing Audit Log", fields=["document_name","item_code","event_type","old_value","new_value","changed_by"]):
+    print(r)
+```
+Expect one row per line with `event_type` matching the compute output and `changed_by` = your user. ✓ FS-006
+
+Open `Pricing Audit Log` list in Desk → filter by `document_name` and confirm you can drill in; try to edit a row → blocked (no write permission). ✓
+
+**13 — Version log**
+Open the `Price Lifecycle Rule` record → sidebar → Versions. Every save since creation is listed. ✓ FS-007
+
+Passing 1–13 means F-O2C-004 is functionally complete at the engine level.
+
+---
+
+## Current state of the app
+
+| Feature | Status |
+|---|---|
+| F-O2C-001 Price List | ✅ |
+| F-O2C-002 Policy | ✅ |
+| F-O2C-003 Control | ✅ |
+| F-O2C-004 Price Lifecycle | ✅ |
+| F-O2C-005 Commercial Validation | ⬜ next |
+
+---
+
+## What Phase 5 needs from you
+
+F-O2C-005 is the **central validation engine** that ties Phases 1–4 together. It's the largest remaining piece, but architecturally simpler than Phase 4 because it's purely glue: it calls the resolvers/engines we already built and produces structured `Commercial Validation Result` rows (Error / Warning / Approval Required).
+
+Two questions before I write it, because the answers change the shape:
+
+**Q1 — Where does it run?** The story says "before calculate/transfer/confirm" — three distinct triggers. Options:
+- **(A)** One entry point `CommercialValidation.run(doc)` with a `stage` parameter (`before_compute`, `before_save`, `before_submit`), called from doc_events in Phase 6. This matches the story literally ("before compute / transfer / confirm").
+- **(B)** One entry point called once at `before_validate`. Simpler but loses the "before each stage" granularity.
+
+I recommend **(A)**.
+
+**Q2 — Who decides "Error → block vs Warning → allow"?** Options:
+- **(A)** The validation engine returns a list; the **caller** (doc_events, in Phase 6) decides what to raise vs. flag. Validation engine stays pure; testable.
+- **(B)** The validation engine itself throws on the first Error.
+
+I recommend **(A)** — consistent with how I built `control_engine.raise_or_flag`. The pure-function style has served us well in Phase 3.
+
+If you don't pick, I'll default to **(A)/(A)** — one entry point with stage, returns results, caller raises. Say the word and I'll write Phase 5.
