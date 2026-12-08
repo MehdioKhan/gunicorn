@@ -1,0 +1,531 @@
+# Phase 5 — `Commercial Validation` Engine (F-O2C-005)
+
+Going with **(A)/(A)**: one class, one `run(stage)` entry point, three stages (`before_compute` / `after_compute` / `before_submit`), pure function that **returns** results — the caller decides whether to throw, warn, or route to approval. This is the last engine. Phase 6 will be wiring.
+
+Two things to note before we build:
+
+1. **`Currency Exchange`** — Frappe v16 ships this DocType in `frappe/geo/doctype/currency_exchange/`. We use it read-only for FS-004. No new master needed.
+2. **No workflow** on `Commercial Validation Result` — it's a system-written log, exactly like `Pricing Audit Log`. Only System Manager reads it; inserts use `ignore_permissions=True` from the engine.
+
+---
+
+## 5.1 DocType: `Commercial Validation Result`
+
+**DocType → + Add DocType → Module: Sales → Naming: auto → Title Field: `document_name` → Search Fields: `document_name, item_code, validation_run`**
+
+No submit. No workflow. No client script.
+
+Fields:
+
+| Fieldname | Label | Type | Options | Extra |
+|---|---|---|---|---|
+| `validation_run` | Validation Run | Data | | Read Only, In Standard Filter, Search Index |
+| `document_type` | Document Type | Data | | Read Only, In Standard Filter |
+| `document_name` | Document Name | Data | | Read Only, In List View, In Standard Filter |
+| `result_type` | Result Type | Select | Error\nWarning\nApproval Required | Read Only, In List View, In Standard Filter |
+| `source` | Source | Select | Pricing\nPolicy\nControl\nLifecycle | Read Only, In Standard Filter |
+| `effect_level` | Effect Level | Select | Header\nLine | Read Only, In Standard Filter |
+| `line_ref` | Line Reference | Data | | Read Only |
+| `item_code` | Item Code | Data | | Read Only, In List View |
+| `message` | Message | Small Text | | Read Only, In List View |
+| `created_at` | Created At | Datetime | | Read Only, In List View |
+| `resolved` | Resolved | Check | | Read Only, Default 0 |
+
+Permissions: **System Manager** — Read only. Remove the default `All` row entirely. (Insert happens from Python with `ignore_permissions=True`; it does not need any permission row.)
+
+---
+
+## 5.2 The engine (one paste)
+
+Create `apps/sales/sales/commercial/validation.py`:
+
+```python
+# apps/sales/sales/commercial/validation.py
+import frappe
+from frappe import _
+from frappe.utils import flt, getdate, now
+from uuid import uuid4
+
+from sales.commercial.lifecycle_engine import resolve_lifecycle_rule
+from sales.commercial.price_list_resolver import get_price
+
+
+class CommercialValidation:
+    """Central engine for F-O2C-005.
+
+    Usage:
+        v = CommercialValidation(context)
+        v.run(stage="before_compute")   # or "after_compute" / "before_submit"
+        if v.has_errors():
+            ...  # caller decides how to react
+    """
+
+    def __init__(self, context):
+        self.context = _normalize_context(context)
+        self.results = []
+        self.run_id = str(uuid4())
+
+    # ---------------- public ----------------
+
+    def run(self, stage="before_submit", log=True):
+        checks = _STAGE_CHECKS.get(stage)
+        if checks is None:
+            frappe.throw(_("Unknown validation stage '{0}'.").format(stage))
+        for check in checks:
+            try:
+                check(self)
+            except Exception as exc:
+                frappe.log_error(title="CommercialValidation check failed: {0}".format(check.__name__))
+                self._add(
+                    "Error", "Pricing", "Header",
+                    "Validation check '{0}' failed: {1}".format(check.__name__, exc),
+                )
+        if log:
+            self._persist()
+        return self.summary()
+
+    def errors(self):
+        return [r for r in self.results if r["result_type"] == "Error"]
+
+    def warnings(self):
+        return [r for r in self.results if r["result_type"] == "Warning"]
+
+    def approvals(self):
+        return [r for r in self.results if r["result_type"] == "Approval Required"]
+
+    def has_errors(self):
+        return bool(self.errors())
+
+    def summary(self):
+        return {
+            "run_id": self.run_id,
+            "errors": len(self.errors()),
+            "warnings": len(self.warnings()),
+            "approvals": len(self.approvals()),
+            "results": self.results,
+        }
+
+    # ---------------- internal ----------------
+
+    def _add(self, result_type, source, effect_level, message, line_ref=None, item_code=None):
+        self.results.append({
+            "result_type": result_type,
+            "source": source,
+            "effect_level": effect_level,
+            "message": message,
+            "line_ref": line_ref,
+            "item_code": item_code,
+        })
+
+    def _persist(self):
+        for r in self.results:
+            try:
+                frappe.get_doc({
+                    "doctype": "Commercial Validation Result",
+                    "validation_run": self.run_id,
+                    "document_type": self.context.get("document_type"),
+                    "document_name": self.context.get("document_name"),
+                    "result_type": r["result_type"],
+                    "source": r["source"],
+                    "effect_level": r["effect_level"],
+                    "line_ref": r.get("line_ref"),
+                    "item_code": r.get("item_code"),
+                    "message": r["message"],
+                    "created_at": now(),
+                    "resolved": 0,
+                }).insert(ignore_permissions=True)
+            except Exception:
+                frappe.log_error(title="Commercial Validation Result insert failed",
+                                 message=frappe.get_traceback())
+
+
+# ---------------- context normalisation ----------------
+
+def _normalize_context(ctx):
+    ctx = dict(ctx or {})
+    ctx.setdefault("on_date", frappe.utils.today())
+    ctx.setdefault("lines", [])
+    ctx.setdefault("document_type", None)
+    ctx.setdefault("document_name", None)
+    ctx.setdefault("customer", None)
+    ctx.setdefault("currency", None)
+    ctx.setdefault("applied_price_list", None)
+    ctx.setdefault("applied_policies", [])
+    for line in ctx["lines"]:
+        line.setdefault("qty", 0)
+        line.setdefault("base_rate", 0)
+        line.setdefault("final_rate", 0)
+        line.setdefault("uom", None)
+        line.setdefault("base_amount", flt(line.get("qty")) * flt(line.get("base_rate")))
+        line.setdefault("final_amount", flt(line.get("qty")) * flt(line.get("final_rate")))
+    return ctx
+
+
+# ---------------- individual checks ----------------
+
+def _check_completeness(v):
+    """FS-001 — required commercial info must be present before compute/confirm."""
+    ctx = v.context
+    if not ctx.get("customer"):
+        v._add("Error", "Pricing", "Header", "Customer is required for pricing.")
+    if not ctx.get("currency"):
+        v._add("Error", "Pricing", "Header", "Document currency is required for pricing.")
+    if not ctx["lines"]:
+        v._add("Error", "Pricing", "Header", "Document has no lines to price.")
+        return
+
+    for idx, line in enumerate(ctx["lines"]):
+        ref = line.get("name") or "row {0}".format(idx + 1)
+        ic = line.get("item_code")
+        if not ic:
+            v._add("Error", "Pricing", "Line",
+                   "{0}: Item is required.".format(ref), line_ref=ref, item_code=ic)
+            continue
+        if not line.get("uom"):
+            v._add("Error", "Pricing", "Line",
+                   "{0}: UOM is required for {1}.".format(ref, ic),
+                   line_ref=ref, item_code=ic)
+        if not flt(line.get("qty")):
+            v._add("Error", "Pricing", "Line",
+                   "{0}: Quantity must be > 0 for {1}.".format(ref, ic),
+                   line_ref=ref, item_code=ic)
+
+
+def _check_rule_validity(v):
+    """FS-002 — active/approved/in-window rules only."""
+    ctx = v.context
+    if not ctx.get("document_type"):
+        return
+    rule = resolve_lifecycle_rule(ctx["document_type"], ctx)
+    if not rule:
+        v._add("Error", "Lifecycle", "Header",
+               "No active Price Lifecycle Rule for document type {0}.".format(ctx["document_type"]))
+
+    if ctx.get("applied_price_list"):
+        pl = frappe.db.get_value(
+            "Sales Price List", ctx["applied_price_list"],
+            ["status", "docstatus", "valid_from", "valid_to"], as_dict=True,
+        )
+        _validate_window(v, pl, "Pricing", "Price List", ctx["applied_price_list"])
+
+    for name in ctx.get("applied_policies") or []:
+        p = frappe.db.get_value(
+            "Sales Commercial Policy", name,
+            ["status", "docstatus", "valid_from", "valid_to"], as_dict=True,
+        )
+        _validate_window(v, p, "Policy", "Policy", name)
+
+
+def _validate_window(v, rec, source, label, name):
+    if not rec:
+        v._add("Error", source, "Header", "{0} '{1}' not found.".format(label, name))
+        return
+    if rec.get("docstatus") != 1:
+        v._add("Error", source, "Header", "{0} '{1}' is not approved.".format(label, name))
+    elif rec.get("status") != "Active":
+        v._add("Error", source, "Header",
+               "{0} '{1}' is not Active (status: {2}).".format(label, name, rec.get("status")))
+    today = getdate(v.context["on_date"])
+    vf, vt = rec.get("valid_from"), rec.get("valid_to")
+    if vf and getdate(vf) > today:
+        v._add("Error", source, "Header",
+               "{0} '{1}' is not yet valid (from {2}).".format(label, name, vf))
+    if vt and getdate(vt) < today:
+        v._add("Error", source, "Header",
+               "{0} '{1}' has expired (to {2}).".format(label, name, vt))
+
+
+def _check_price_rows(v):
+    """FS-003 — each line must resolve to a valid positive price."""
+    ctx = v.context
+    for idx, line in enumerate(ctx["lines"]):
+        ref = line.get("name") or "row {0}".format(idx + 1)
+        ic, uom = line.get("item_code"), line.get("uom")
+        if not ic or not uom:
+            continue
+        rate, doc = get_price(ctx["customer"], ic, uom, ctx["on_date"], ctx.get("currency"))
+        if rate is None:
+            v._add("Error", "Pricing", "Line",
+                   "{0}: No valid price found for {1} (UOM {2}).".format(ref, ic, uom),
+                   line_ref=ref, item_code=ic)
+        elif flt(rate) <= 0:
+            v._add("Warning", "Pricing", "Line",
+                   "{0}: Resolved rate for {1} is not positive ({2}).".format(ref, ic, rate),
+                   line_ref=ref, item_code=ic)
+
+
+def _check_currency(v):
+    """FS-004 — currency conversion must be allowed and have a valid rate."""
+    ctx = v.context
+    pl_name = ctx.get("applied_price_list")
+    if not pl_name or not ctx.get("currency"):
+        return
+    pl = frappe.db.get_value(
+        "Sales Price List", pl_name,
+        ["currency", "allow_currency_conversion"], as_dict=True,
+    )
+    if not pl or pl.currency == ctx["currency"]:
+        return
+    if not pl.allow_currency_conversion:
+        v._add("Error", "Pricing", "Header",
+               "Price List '{0}' currency {1} differs from document currency {2} "
+               "and conversion is not allowed.".format(pl_name, pl.currency, ctx["currency"]))
+        return
+    rate = _get_exchange_rate(pl.currency, ctx["currency"], ctx["on_date"])
+    if not rate:
+        v._add("Error", "Pricing", "Header",
+               "No exchange rate from {0} to {1} on {2}.".format(
+                   pl.currency, ctx["currency"], ctx["on_date"]))
+    elif flt(rate) <= 0:
+        v._add("Error", "Pricing", "Header",
+               "Exchange rate {0} from {1} to {2} is not positive.".format(
+                   rate, pl.currency, ctx["currency"]))
+
+
+def _check_policy_combination(v):
+    """FS-005 — combination of applied policies must be allowed."""
+    ctx = v.context
+    applied = ctx.get("applied_policies") or []
+    if len(applied) < 2:
+        return
+    try:
+        docs = [frappe.get_cached_doc("Sales Commercial Policy", n) for n in applied]
+    except frappe.DoesNotExistError as exc:
+        v._add("Error", "Policy", "Header", "Policy not found: {0}".format(exc))
+        return
+
+    for i, d1 in enumerate(docs):
+        if d1.is_combinable:
+            continue
+        for d2 in docs[i + 1:]:
+            if d1.policy_type == d2.policy_type:
+                v._add("Error", "Policy", "Header",
+                       "Policies '{0}' and '{1}' cannot be combined "
+                       "(both {2}, '{0}' is non-combinable).".format(
+                           d1.name, d2.name, d1.policy_type))
+
+
+def _check_final_amounts(v):
+    """FS-006 — totals must be valid and internally consistent."""
+    ctx = v.context
+    total_final = 0.0
+    for idx, line in enumerate(ctx["lines"]):
+        ref = line.get("name") or "row {0}".format(idx + 1)
+        ic = line.get("item_code")
+        fr = flt(line.get("final_rate"))
+        if fr <= 0:
+            v._add("Error", "Pricing", "Line",
+                   "{0}: Final rate for {1} is not positive ({2}).".format(ref, ic, fr),
+                   line_ref=ref, item_code=ic)
+        total_final += flt(line.get("final_amount"))
+
+    if total_final < 0:
+        v._add("Error", "Pricing", "Header",
+               "Document final total is negative ({0}).".format(total_final))
+
+    if ctx.get("document_total") is not None:
+        declared = flt(ctx["document_total"])
+        if abs(declared - total_final) > 0.01:
+            v._add("Warning", "Pricing", "Header",
+                   "Declared document total ({0}) differs from sum of lines ({1}).".format(
+                       declared, total_final))
+
+
+def _get_exchange_rate(from_currency, to_currency, on_date):
+    today = getdate(on_date)
+    rows = frappe.get_all(
+        "Currency Exchange",
+        filters={
+            "from_currency": from_currency,
+            "to_currency": to_currency,
+            "date": ["<=", today],
+        },
+        fields=["exchange_rate"],
+        order_by="date desc",
+        limit=1,
+    )
+    return rows[0].exchange_rate if rows else None
+
+
+# ---------------- stage registry ----------------
+
+_STAGE_CHECKS = {
+    "before_compute": [
+        _check_completeness,
+        _check_rule_validity,
+        _check_price_rows,
+        _check_currency,
+        _check_policy_combination,
+    ],
+    "after_compute": [
+        _check_final_amounts,
+    ],
+    "before_submit": [
+        _check_completeness,
+        _check_rule_validity,
+        _check_price_rows,
+        _check_currency,
+        _check_policy_combination,
+        _check_final_amounts,
+    ],
+}
+```
+
+---
+
+## 5.3 Extend `api.py`
+
+Append to `apps/sales/sales/api.py`:
+
+```python
+@frappe.whitelist()
+def test_validation(payload: str, stage: str = "before_submit", log: str = "0") -> dict:
+    from sales.commercial.validation import CommercialValidation
+    v = CommercialValidation(json.loads(payload))
+    return v.run(stage=stage, log=(log == "1"))
+```
+
+```bash
+bench --site your-site.local clear-cache
+```
+
+---
+
+## 5.4 Workspace update
+
+Add to the **Sales** workspace:
+- Shortcut: `Commercial Validation Result`
+- Card **Audit**: `Pricing Audit Log`, `Control Violation Log`, `Commercial Validation Result`
+
+---
+
+## 5.5 Verification checklist (browser console)
+
+Baseline context — replace names as needed:
+
+```js
+const vctx = (overrides={}) => JSON.stringify({
+  document_type: "Sales Order",
+  document_name: "SO-TEST-1",
+  customer: "Acme",
+  on_date: "2026-12-01",
+  currency: "USD",
+  applied_price_list: "SPL-00001",
+  applied_policies: ["SCP-00001"],
+  lines: [
+    { name: "row1", item_code: "SKU-1", uom: "Nos", qty: 2, base_rate: 100, final_rate: 85 },
+    { name: "row2", item_code: "SKU-2", uom: "Nos", qty: 1, base_rate: 200, final_rate: 200 },
+  ],
+  document_total: 370,
+  ...overrides,
+});
+
+const runV = (overrides={}, stage="before_submit") =>
+  frappe.call({method:"sales.api.test_validation",
+    args:{ payload: vctx(overrides), stage, log: "0" }}).then(r=>console.log(r.message));
+```
+
+**1 — clean pass**
+```js
+runV();
+// → { errors: 0, warnings: 0, approvals: 0, results: [] }
+```
+(Assuming you have an Active Sales Order Lifecycle Rule from Phase 4. If not, you'll get one Error: "No active Price Lifecycle Rule..." — that's the correct behavior.)
+
+**2 — FS-001 completeness**
+```js
+runV({customer: null});                      // Error: Customer is required
+runV({currency: null});                      // Error: currency required
+runV({lines: []});                           // Error: no lines
+runV({lines:[{name:"row1", item_code: null, uom: "Nos", qty: 2}]}); // Error: item required
+runV({lines:[{name:"row1", item_code: "SKU-1", uom: null, qty: 2}]}); // Error: UOM required
+runV({lines:[{name:"row1", item_code: "SKU-1", uom: "Nos", qty: 0}]}); // Error: qty must be > 0
+```
+
+**3 — FS-002 rule validity**
+```js
+runV({applied_price_list: "SPL-NONEXIST"});   // Error: Price List not found
+runV({applied_policies: ["SCP-NONEXIST"]});   // Error: Policy not found
+// Then: create an Active rule with valid_from = tomorrow, re-run with on_date = today
+//   → Error: not yet valid
+```
+
+**4 — FS-003 price row**
+```js
+runV({lines: [{name:"row1", item_code: "SKU-UNKNOWN", uom: "Nos", qty: 1, base_rate: 0, final_rate: 0}]});
+// → Error: No valid price found for SKU-UNKNOWN (UOM Nos)
+```
+Then create an Item + Price List row where rate = 0:
+```
+// → Warning: Resolved rate for ... is not positive
+```
+
+**5 — FS-004 currency**
+```js
+// Create a Price List with currency = "EUR" (via UI), Active, allow_currency_conversion = 0
+runV({applied_price_list: "SPL-EUR-NAME", currency: "USD"});
+// → Error: currencies differ and conversion not allowed
+
+// Set allow_currency_conversion = 1 on that Price List, re-run
+// → either passes (if exchange rate exists for EUR→USD today) or Error: No exchange rate
+```
+Then ensure an exchange rate exists in the `Currency Exchange` list for EUR→USD on or before `2026-12-01`, re-run → Error goes away.
+
+**6 — FS-005 policy combination**
+Create two Active policies on the same scope, both `policy_type=Discount`, one of them with `is_combinable=0`. Apply both in context:
+```js
+runV({applied_policies: ["SCP-00001", "SCP-00002"]});  // where SCP-00002 is non-combinable
+// → Error: cannot be combined
+```
+
+**7 — FS-006 final amounts**
+```js
+runV({document_total: 9999});   // Warning: declared total differs from sum
+runV({lines: [
+  {name:"row1", item_code:"SKU-1", uom:"Nos", qty:2, base_rate:100, final_rate:0},
+], document_total: 0});
+// → Error: Final rate for SKU-1 is not positive (0.0)
+```
+
+**8 — Stage routing**
+- `stage: "before_compute"` → FS-006 is **not** run (only checks 1–5). This is by design — FS-006 requires computed rates.
+- `stage: "after_compute"` → only FS-006 runs.
+- `stage: "before_submit"` → everything runs.
+
+```js
+runV({document_total: 9999}, "before_compute"); // → no warning (FS-006 skipped)
+runV({document_total: 9999}, "after_compute");  // → Warning (FS-006 runs)
+runV({document_total: 9999}, "before_submit");  // → Warning
+```
+
+**9 — Persistence**
+Re-run the previous call with `log: "1"`:
+```js
+frappe.call({method:"sales.api.test_validation",
+  args:{payload: vctx({document_total: 9999}), stage: "before_submit", log: "1"}}).then(r=>console.log(r.message));
+```
+Then in Desk, open `Commercial Validation Result` list → filter `document_name = SO-TEST-1` → the Warning row is there with the same `validation_run` in the summary. Try to edit it → blocked (read-only). ✓ FS-007
+
+**10 — `has_errors()` behavior**
+```js
+runV({customer: null}).then(m => m.errors > 0 ? console.warn("blocks") : console.log("allow"));
+// → blocks — caller can now use this to decide
+```
+
+Passing 1–10 means F-O2C-005 is functionally complete at the engine level.
+
+---
+
+## Current state of the app
+
+| Feature | Status |
+|---|---|
+| F-O2C-001 Price List | ✅ |
+| F-O2C-002 Policy | ✅ |
+| F-O2C-003 Control | ✅ |
+| F-O2C-004 Price Lifecycle | ✅ |
+| F-O2C-005 Commercial Validation | ✅ |
+
+All five engines are now built and independently testable. You have, on your Desk:
+
+- **Masters:** UOM, Item, Item Group, Customer, Customer Group, Curr
